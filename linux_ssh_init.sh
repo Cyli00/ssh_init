@@ -33,6 +33,7 @@ CONFIG_BACKUP=""
 CONFIG_TEMP=""
 CONFIG_HAD_PREVIOUS=0
 CONFIG_CHANGED=0
+APT_MIRROR="default"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # UI Functions
@@ -175,6 +176,9 @@ validate_pubkey() {
     # Only accept a single, unadorned authorized_keys public key, not options,
     # arbitrary text, or multiline input. ssh-keygen verifies the key blob.
     [[ "$key" != *$'\r'* && "$key" != *$'\n'* ]] || return 1
+    # Tabs are allowed as field separators, but reject other control characters
+    # (including terminal escape sequences in an untrusted key comment).
+    [[ "${key//$'\t'/}" != *[[:cntrl:]]* ]] || return 1
     [[ "$key" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+([A-Za-z0-9+/]+={0,2})([[:space:]].*)?$ ]] || return 1
 
     tmp="$(mktemp)" || return 1
@@ -203,14 +207,131 @@ user_exists() {
     id "$1" >/dev/null 2>&1
 }
 
+# Only replace known public distribution archive URLs. Keep security
+# repositories, custom/cloud/private repositories and Signed-By options intact.
+# APT still validates repository signatures with the normal system keyrings.
+rewrite_apt_sources() {
+    local file="$1" mirror="$2" format=list
+    [[ "$file" == *.sources ]] && format=deb822
+    awk -v mirror="$mirror" -v format="$format" '
+        function is_security(s) {
+            sub(/^[Ss][Uu][Ii][Tt][Ee][Ss]:[[:space:]]*/, "", s)
+            sub(/[[:space:]]*#.*/, "", s)
+            return s ~ /(^|[[:space:]])[^[:space:]]+(-security|\/updates)([[:space:]]|$)/
+        }
+        function rewrite(line,    n, a, i, result, changed, prefix) {
+            # Accept URIs: with or without a space after the colon.
+            if (match(line, /^[Uu][Rr][Ii][Ss]:/)) {
+                prefix=substr(line, 1, RLENGTH)
+                line=substr(line, RLENGTH+1)
+            }
+            n = split(line, a, /[[:space:]]+/)
+            for (i=1; i<=n; i++) {
+                if (a[i] ~ /^https?:\/\/(deb|ftp(\.[a-z0-9-]+)?)\.debian\.org\/debian\/?$/) {
+                    a[i] = mirror "/debian"; changed=1
+                } else if (a[i] ~ /^https?:\/\/([a-z0-9-]+\.)?archive\.ubuntu\.com\/ubuntu\/?$/) {
+                    a[i] = mirror "/ubuntu"; changed=1
+                } else if (a[i] ~ /^https?:\/\/ports\.ubuntu\.com\/ubuntu-ports\/?$/) {
+                    a[i] = mirror "/ubuntu-ports"; changed=1
+                }
+                result = (i == 1 ? a[i] : result " " a[i])
+            }
+            return changed ? prefix (prefix != "" && result !~ /^[[:space:]]/ ? " " : "") result : prefix line
+        }
+        BEGIN { if (format == "deb822") { RS=""; FS="\n"; ORS="\n\n" } }
+        format == "list" {
+            if ($0 ~ /^[[:space:]]*deb(-src)?[[:space:]]/ && !is_security($0)) {
+                line=$0
+                comment=""
+                if (match(line, /[[:space:]]+#/)) {
+                    comment=substr(line, RSTART)
+                    line=substr(line, 1, RSTART-1)
+                }
+                print rewrite(line) comment
+            } else print
+            next
+        }
+        {
+            # A DEB822 stanza can combine suites. Do not remap any of it if
+            # one suite is a security suite (including a folded Suites field).
+            in_suites=0; security=0
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^[Ss][Uu][Ii][Tt][Ee][Ss]:/) in_suites=1
+                else if ($i !~ /^[[:space:]]/) in_suites=0
+                if (in_suites && is_security($i)) security=1
+            }
+            if (security) { print; next }
+            in_uris=0
+            for (i=1; i<=NF; i++) {
+                if ($i ~ /^[Uu][Rr][Ii][Ss]:/) in_uris=1
+                else if ($i !~ /^[[:space:]]/) in_uris=0
+                if (in_uris) $i=rewrite($i)
+            }
+            # Reconstruct the stanza with newlines, not awk default OFS.
+            result=$1
+            for (i=2; i<=NF; i++) result=result "\n" $i
+            print result
+        }
+    ' "$file"
+}
+
+# Runs in a subshell so cleanup cannot overwrite the main SSH rollback trap.
+install_sudo_with_mirror() (
+    local mirror="$1" apt_dir="${2:-/etc/apt}" tmp file target original_umask
+    case "$mirror" in
+        tuna) mirror="https://mirrors.tuna.tsinghua.edu.cn" ;;
+        ustc) mirror="https://mirrors.ustc.edu.cn" ;;
+        *) print_err "Unknown APT mirror: $mirror"; return 1 ;;
+    esac
+    tmp="$(mktemp -d)" || return 1
+    trap 'rm -rf -- "$tmp"' EXIT
+    chmod 755 "$tmp"
+    mkdir -p "$tmp/sources.list.d" "$tmp/lists" || return 1
+    chmod 700 "$tmp/sources.list.d"
+    # Sources can include credentials; do not expose copies to other users.
+    original_umask="$(umask)"
+    umask 077
+    # Preserve system source configuration; use temporary source files and
+    # metadata for both update and install. Include deb822 and legacy lists.
+    : > "$tmp/sources.list"
+    local changed=0
+    for file in "$apt_dir/sources.list" "$apt_dir/sources.list.d/"*.list "$apt_dir/sources.list.d/"*.sources; do
+        [[ -f "$file" ]] || continue
+        if [[ "$file" == "$apt_dir/sources.list" ]]; then
+            target="$tmp/sources.list"
+        else
+            target="$tmp/sources.list.d/${file##*/}"
+        fi
+        rewrite_apt_sources "$file" "$mirror" > "$target" || return 1
+        if ! cmp -s "$file" "$target"; then changed=1; fi
+    done
+    umask "$original_umask"
+    if (( changed == 0 )); then
+        print_warn "No standard archive URL was replaced; using configured sources."
+    fi
+    print_info "Temporary APT mirror: $mirror (security sources kept)"
+    local -a apt_opts=(
+        -o "Dir::Etc::sourcelist=$tmp/sources.list"
+        -o "Dir::Etc::sourceparts=$tmp/sources.list.d"
+        -o "Dir::State::lists=$tmp/lists"
+    )
+    apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -qq || return 1
+    apt-get "${apt_opts[@]}" install -y -qq sudo || return 1
+)
+
 ensure_sudo_installed() {
     if command -v sudo >/dev/null 2>&1; then
         return 0
     fi
     print_action "Installing sudo..."
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq >/dev/null 2>&1
-    apt-get install -y -qq sudo >/dev/null 2>&1
+    if [[ "$APT_MIRROR" == "default" ]]; then
+        apt-get update -qq || return 1
+        apt-get install -y -qq sudo || return 1
+    elif ! install_sudo_with_mirror "$APT_MIRROR"; then
+        print_err "Mirror installation failed; check connectivity or rerun without --mirror."
+        return 1
+    fi
     print_ok "sudo installed"
 }
 
@@ -387,8 +508,18 @@ preflight_ssh() {
 }
 
 verify_sshd_effective() {
-    local effective key expected actual spec
-    if ! effective="$("$SSHD_BIN" -T -C "user=${TARGET_USER},host=localhost,addr=127.0.0.1")"; then
+    verify_sshd_for_user "$TARGET_USER" || return 1
+    # Match User root may override PermitRootLogin even if the selected login
+    # user is non-root. Verify the root context separately before restarting.
+    if [[ "$TARGET_USER" != root ]]; then
+        verify_sshd_for_user root || return 1
+    fi
+    return 0
+}
+
+verify_sshd_for_user() {
+    local user="$1" effective key expected actual spec
+    if ! effective="$("$SSHD_BIN" -T -C "user=${user},host=localhost,addr=127.0.0.1")"; then
         print_err "Could not inspect effective sshd settings"
         return 1
     fi
@@ -400,6 +531,13 @@ verify_sshd_effective() {
         key="${spec%%:*}"
         expected="${spec#*:}"
         actual="$(awk -v k="$key" '$1 == k { print $2 }' <<< "$effective")"
+        # OpenSSH versions differ in which spelling sshd -T emits for the
+        # same key-only root login policy. Accept only the exact legacy alias;
+        # do not conflate it with yes, no, forced-commands-only, or extra lines.
+        if [[ "$key" == permitrootlogin ]]; then
+            [[ "$actual" == without-password ]] && actual=prohibit-password
+            [[ "$expected" == without-password ]] && expected=prohibit-password
+        fi
         if [[ "$actual" != "$expected" ]]; then
             print_err "Effective ${key} is '${actual:-unset}', expected '${expected}'"
             print_info "Review earlier sshd_config.d files, Port directives, and Match blocks."
@@ -454,14 +592,14 @@ read_port() {
 
     while true; do
         echo -ne "${ARROW} New SSH port [${default_port}]: " >&2
-        read -r port
+        read -r port || return 1
         port="${port:-$default_port}"
 
         if is_valid_port "$port"; then
             if (( port < 1024 )) && (( port != 22 )); then
                 print_warn "Port ${port} is a privileged port (< 1024)"
                 echo -ne "   Continue anyway? [y/N]: " >&2
-                read -r confirm
+                read -r confirm || return 1
                 [[ "${confirm,,}" == "y" ]] && break
             else
                 break
@@ -480,7 +618,7 @@ read_username() {
 
     while true; do
         echo -ne "${ARROW} Login user [${default_user}]: " >&2
-        read -r username
+        read -r username || return 1
         username="${username:-$default_user}"
 
         if is_valid_username "$username"; then
@@ -501,7 +639,7 @@ read_permit_root() {
     local choice=""
     while true; do
         echo -ne "${ARROW} Select [1]: " >&2
-        read -r choice
+        read -r choice || return 1
         choice="${choice:-1}"
 
         case "$choice" in
@@ -512,26 +650,118 @@ read_permit_root() {
     done
 }
 
-read_pubkey() {
-    echo -e "${ARROW} Paste your SSH public key (ssh-ed25519/ssh-rsa/ecdsa):" >&2
-    local key=""
+read_pubkey() (
+    echo -e "${ARROW} Paste your SSH public key (ssh-ed25519/ssh-rsa/ecdsa), then press Enter:" >&2
+    local key="" line="" tail="" paste_start=$'\033[200~' paste_end=$'\033[201~'
+    local terminal=0
+    if [[ -t 0 ]]; then
+        terminal=1
+        # Bash read -e truncates a multiline Readline paste to its first
+        # line. Handle terminal bracket markers explicitly instead, so extra
+        # keys cannot be accepted by silently dropping the rest of the paste.
+        printf '\033[?2004h' >&2
+        trap 'printf "\033[?2004l" >&2' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        print_info "Input hidden; review the key fingerprint before applying." >&2
+    fi
 
     while true; do
         echo -ne "   " >&2
-        IFS= read -r key || return 1
+        if (( terminal )); then
+            IFS= read -r -s key || return 1
+            printf '\n' >&2
+            if [[ "$key" == "$paste_start"* ]]; then
+                key="${key#"$paste_start"}"
+                # A paste may contain CRLF or multiple trailing blank lines.
+                # Its closing marker arrives with the next explicit Enter
+                # unless the clipboard already contains a newline after it.
+                while [[ "$key" != *"$paste_end"* ]]; do
+                    IFS= read -r -s line || return 1
+                    key+=$'\n'"$line"
+                done
+                tail="${key#*"$paste_end"}"
+                key="${key%%"$paste_end"*}"
+                if [[ "$tail" == *[![:space:]]* ]]; then
+                    print_warn "Unexpected input after paste; paste one key again."
+                    continue
+                fi
+            else
+                # A terminal without bracketed-paste support can queue several
+                # lines. Collect them before validation rather than let them
+                # become answers to later prompts.
+                while IFS= read -r -s -t 0.1 line; do
+                    key+=$'\n'"$line"
+                done
+            fi
+        else
+            IFS= read -r key || return 1
+        fi
+        # Trim surrounding whitespace (including clipboard CR/LF). Never
+        # concatenate nonblank lines or accept more than one public key.
+        key="${key#"${key%%[![:space:]]*}"}"
+        key="${key%"${key##*[![:space:]]}"}"
+        [[ -n "$key" ]] || continue
 
         if validate_pubkey "$key"; then
-            echo "$key"
+            printf '%s\n' "$key"
             return 0
         fi
-        print_warn "Invalid public key. Paste a complete OpenSSH public key; cannot bypass validation."
+        print_warn "Invalid public key. Paste exactly one complete OpenSSH public key; cannot bypass validation."
     done
+)
+
+confirm_apply() {
+    local answer="" fingerprint
+    fingerprint="$(ssh-keygen -lf - <<< "$PUBKEY" | awk '{print $1, $2, $NF}')" || return 1
+    echo "" >&2
+    printf '%s\n' "Review before applying:" \
+        "  SSH port: $SSH_PORT" "  Login user: $TARGET_USER" \
+        "  PermitRootLogin: $PERMIT_ROOT" "  Public key: $fingerprint" \
+        "  APT mirror: $APT_MIRROR (only if sudo must be installed)" >&2
+    # If a terminal does not support bracketed paste, discard any already
+    # buffered input before presenting the confirmation prompt. A pipeline
+    # remains supported with an explicit APPLY line.
+    if [[ -t 0 ]]; then
+        while IFS= read -r -t 0.05 answer; do :; done
+    fi
+    while true; do
+        echo -ne "${ARROW} Type APPLY to continue, or n to cancel: " >&2
+        IFS= read -r answer || return 1
+        answer="${answer%$'\r'}"
+        case "$answer" in
+            APPLY) return 0 ;;
+            n|N|no|NO) return 1 ;;
+            '') ;; # Pasted trailing line breaks must never confirm.
+            *) print_warn "Only the explicit word APPLY confirms this change." ;;
+        esac
+    done
+}
+
+parse_args() {
+    while (($#)); do
+        case "$1" in
+            --mirror)
+                if (($# < 2)); then print_err "--mirror requires default, tuna, or ustc"; return 1; fi
+                APT_MIRROR="$2"; shift 2 ;;
+            --mirror=*) APT_MIRROR="${1#*=}"; shift ;;
+            -h|--help)
+                printf 'Usage: sudo bash %s [--mirror default|tuna|ustc]\n' "$0"
+                exit 0 ;;
+            *) print_err "Unknown option: $1"; return 1 ;;
+        esac
+    done
+    case "$APT_MIRROR" in
+        default|tuna|ustc) ;;
+        *) print_err "Unsupported mirror: $APT_MIRROR (use default, tuna, or ustc)"; return 1 ;;
+    esac
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Main
 # ══════════════════════════════════════════════════════════════════════════════
 main() {
+    parse_args "$@"
     # Pre-flight checks
     require_root
     detect_distro
@@ -578,6 +808,10 @@ main() {
     # ─────────────────────────────────────────────────────────────────────────
     print_step 4 "Public Key"
     PUBKEY="$(read_pubkey)"
+    if ! confirm_apply; then
+        print_warn "Cancelled before making changes."
+        return 1
+    fi
 
     # ─────────────────────────────────────────────────────────────────────────
     # Step 5: Apply Configuration
