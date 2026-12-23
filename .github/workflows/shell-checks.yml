@@ -15,3 +15,5 @@ jobs:
       - uses: actions/checkout@v4
       - name: Bash syntax and regression tests
         run: bash tests/test_hardening.sh
+      - name: Interactive paste regression
+        run: python3 tests/test_interactive.py
