@@ -33,6 +33,12 @@ CONFIG_BACKUP=""
 CONFIG_TEMP=""
 CONFIG_HAD_PREVIOUS=0
 CONFIG_CHANGED=0
+SSHD_RUN_DIR="/run/sshd"
+SOCKET_ACTIVATION=0
+SOCKET_WAS_ACTIVE=0
+SOCKET_WAS_ENABLED=0
+SERVICE_WAS_ENABLED=0
+SOCKET_CHANGED=0
 APT_MIRROR="default"
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -461,12 +467,69 @@ sshd_check() {
     print_ok "Configuration valid and effective"
 }
 
+# True when systemd owns the SSH listening port (default since Ubuntu 22.10).
+socket_activation_in_use() {
+    systemctl is-active --quiet ssh.socket 2>/dev/null ||
+        systemctl is-enabled --quiet ssh.socket 2>/dev/null
+}
+
+# The socket can keep listening on the old port after ssh.service restarts, so
+# let sshd own the port. Existing sessions survive; new logins pause briefly.
+# rollback_on_exit undoes a partial switch.
+switch_to_ssh_service() {
+    print_action "Switching from ssh.socket to ssh.service"
+    SOCKET_CHANGED=1
+    # Enable the service first so SSH still starts after an unexpected reboot.
+    if ! systemctl enable "$SSH_SERVICE" >/dev/null 2>&1; then
+        print_err "Failed to enable ${SSH_SERVICE}.service"
+        return 1
+    fi
+    if ! systemctl disable --now ssh.socket >/dev/null 2>&1; then
+        print_err "Failed to disable ssh.socket"
+        return 1
+    fi
+}
+
+# Return to the original units. The socket cannot start while the service is
+# running, so stop the service first and start it again if the socket fails.
+restore_ssh_socket() {
+    print_warn "Restoring ssh.socket activation"
+    # Ubuntu generates the socket's ports from sshd_config on daemon-reload.
+    systemctl daemon-reload || true
+    if (( SOCKET_WAS_ENABLED == 1 )); then
+        systemctl enable ssh.socket >/dev/null 2>&1 ||
+            print_err "Could not re-enable ssh.socket; check it manually"
+    fi
+    if (( SOCKET_WAS_ACTIVE == 1 )); then
+        systemctl stop "$SSH_SERVICE" 2>/dev/null || true
+        if ! systemctl start ssh.socket 2>/dev/null; then
+            print_err "Could not restart ssh.socket; falling back to ${SSH_SERVICE}.service"
+            # Leave the service enabled so that SSH also survives a reboot.
+            systemctl restart "$SSH_SERVICE" 2>/dev/null
+            return
+        fi
+    elif ! systemctl restart "$SSH_SERVICE" 2>/dev/null; then
+        return 1
+    fi
+    if (( SERVICE_WAS_ENABLED == 0 )); then
+        systemctl disable "$SSH_SERVICE" >/dev/null 2>&1 || true
+    fi
+}
+
 restart_sshd() {
+    if (( SOCKET_ACTIVATION == 1 )); then
+        switch_to_ssh_service || exit 1
+    fi
     print_action "Restarting SSH service"
     if systemctl restart "${SSH_SERVICE}" 2>/dev/null; then
         print_ok "SSH service restarted"
     else
         print_err "Failed to restart SSH service"
+        exit 1
+    fi
+    # A leftover unit dependency could pull the socket back in.
+    if (( SOCKET_ACTIVATION == 1 )) && socket_activation_in_use; then
+        print_err "ssh.socket is still active or enabled; check overrides in /etc/systemd/system/ssh.service.d"
         exit 1
     fi
 }
@@ -494,16 +557,23 @@ preflight_ssh() {
         print_err "Required tools: sshd, ssh-keygen, and systemctl"
         return 1
     fi
+    # With socket activation, systemd creates this directory only once the first
+    # connection starts ssh.service, and sshd -t fails without it.
+    if [[ ! -d "$SSHD_RUN_DIR" ]] && socket_activation_in_use; then
+        mkdir -m 0755 -- "$SSHD_RUN_DIR" || return 1
+    fi
     if ! "$SSHD_BIN" -t; then
         print_err "Existing sshd configuration is invalid; not making changes"
         return 1
     fi
-    # A running systemd SSH socket can keep listening on the old port even
-    # when sshd -T reports the new one. Avoid silently claiming success.
-    if [[ "$SSH_PORT" != "22" ]] &&
-       { systemctl is-active --quiet ssh.socket || systemctl is-enabled --quiet ssh.socket; }; then
-        print_err "ssh.socket is active/enabled; disable socket activation and use ssh.service before changing ports"
-        return 1
+    # Only record the state here. The switch happens in restart_sshd, after the
+    # new configuration has been validated.
+    if [[ "$SSH_PORT" != "22" ]] && socket_activation_in_use; then
+        SOCKET_ACTIVATION=1
+        if systemctl is-active --quiet ssh.socket; then SOCKET_WAS_ACTIVE=1; fi
+        if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then SOCKET_WAS_ENABLED=1; fi
+        if systemctl is-enabled --quiet "$SSH_SERVICE" 2>/dev/null; then SERVICE_WAS_ENABLED=1; fi
+        print_info "ssh.socket is in use; it will be replaced by ${SSH_SERVICE}.service"
     fi
 }
 
@@ -560,7 +630,13 @@ rollback_on_exit() {
             print_err "Automatic rollback failed; remove ${CONFIG_FILE} manually!"
         fi
         # If the new service was started, restore its previous configuration.
-        if ! systemctl restart "$SSH_SERVICE" 2>/dev/null; then
+        if (( SOCKET_CHANGED == 1 )); then
+            if ! restore_ssh_socket; then
+                print_err "Could not restore the previous SSH units; inspect them manually"
+            fi
+        elif (( SOCKET_ACTIVATION == 1 )); then
+            : # Neither unit was touched, so the original listener still runs.
+        elif ! systemctl restart "$SSH_SERVICE" 2>/dev/null; then
             print_err "Could not restart the previous SSH service; inspect it manually"
         fi
     fi
@@ -719,6 +795,9 @@ confirm_apply() {
         "  SSH port: $SSH_PORT" "  Login user: $TARGET_USER" \
         "  PermitRootLogin: $PERMIT_ROOT" "  Public key: $fingerprint" \
         "  APT mirror: $APT_MIRROR (only if sudo must be installed)" >&2
+    if [[ "$SSH_PORT" != "22" ]] && socket_activation_in_use; then
+        echo "  SSH activation: ssh.socket will be disabled and replaced by ssh.service" >&2
+    fi
     # If a terminal does not support bracketed paste, discard any already
     # buffered input before presenting the confirmation prompt. A pipeline
     # remains supported with an explicit APPLY line.

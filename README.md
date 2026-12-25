@@ -98,16 +98,16 @@ Test in a NEW terminal:
 - 公钥必须能通过 `ssh-keygen` 校验；无效密钥不能强行跳过。只粘贴一条完整的 OpenSSH 公钥，首尾空白、CRLF、空行会被忽略，不应粘贴私钥或多条公钥。支持 bracketed paste 的终端会收集完整粘贴内容，拒绝包含第二条公钥的输入。输入过程不回显，确认时展示指纹。
 - 检查端口、用户、Root 策略、公钥 SHA256 指纹后，手动输入大写 `APPLY` 并回车才开始修改；粘贴遗留的空行不会确认，输入 `n` 或 EOF 会取消。
 - `sshd -T` 输出 `without-password` 与 `prohibit-password` 视为等价，不会因此误回滚；实际的非等价配置仍会中止。
-- 在写入 SSH 配置之前会检测原始配置和 socket activation；变更后检查 `sshd -t` 和 `sshd -T` 的有效参数
-- 若 SSH 检查或服务重启失败，自动恢复此前的本脚本管理的配置文件（不会删除新建用户或已安装的密钥）
+- 在写入 SSH 配置之前会检测原始配置和 socket activation；若使用 `ssh.socket`（Ubuntu 22.10 及以后默认）且新端口不是 22，会在确认界面提示，并在新配置校验通过后自动切换到 `ssh.service`；变更后检查 `sshd -t` 和 `sshd -T` 的有效参数
+- 若 SSH 检查、socket 切换或服务重启失败，自动恢复此前的本脚本管理的配置文件，以及原来的 `ssh.socket` / `ssh.service` 状态（不会删除新建用户或已安装的密钥）
 - 非 root 用户的 `NOPASSWD:ALL` 需要明确确认；若禁用 root SSH，目标用户必须具备可用的 sudo 提权方式
 - 遇到 `.ssh` 或 `authorized_keys` 符号链接会拒绝执行，避免写入意外位置
 
 ## 限制与操作前检查
 
-- **自动回滚只覆盖本脚本写入的 sshd drop-in**，不能自动恢复防火墙规则、账户或云平台安全组
+- **自动回滚只覆盖本脚本写入的 sshd drop-in 和 `ssh.socket` / `ssh.service` 状态**，不能自动恢复防火墙规则、账户或云平台安全组
 - 各系统的 SSH 配置可能由更早加载的配置文件覆盖；这种情况会中止，请先手动检查现有设置。对于非 root 目标用户也检查 root 的 localhost 匹配上下文；其他远程地址或 Match 条件仍需实际连接验证。
-- 若采用 `ssh.socket` 且要更换端口，请先切换到 `ssh.service` 并确认服务正常运行；脚本不会自动修改 socket 的监听端口
+- 从 `ssh.socket` 切换到 `ssh.service` 时，新连接会短暂中断，已有会话不受影响；脚本不会修改 socket 的监听端口。如需恢复 socket activation，运行 `systemctl disable --now ssh.service; systemctl enable --now ssh.socket`
 - 若拒绝免密 sudo，必须给新用户设置密码才能使用常规 sudo；特别是在禁用 root 登录前
 - 请预先在云安全组放行目标 TCP 端口，并保持现有 SSH 会话连接
 - `bash tests/test_hardening.sh` 和 `python3 tests/test_interactive.py` 可运行不需要 root 权限的回归检查（后者模拟真实终端粘贴）；它们不能代替真实 Debian/Ubuntu 主机上的端到端验证
