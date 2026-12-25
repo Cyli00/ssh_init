@@ -25,7 +25,7 @@ readonly WARN="⚠"
 # ══════════════════════════════════════════════════════════════════════════════
 DISTRO=""
 SSH_SERVICE=""
-TOTAL_STEPS=5
+TOTAL_STEPS=6
 CURRENT_STEP=0
 SSHD_BIN=""
 CONFIG_FILE=""
@@ -33,7 +33,14 @@ CONFIG_BACKUP=""
 CONFIG_TEMP=""
 CONFIG_HAD_PREVIOUS=0
 CONFIG_CHANGED=0
+LEGACY_FILE=""
+LEGACY_BACKUP=""
 SSHD_RUN_DIR="/run/sshd"
+SSHD_DROPIN_DIR="/etc/ssh/sshd_config.d"
+BAN_ATTEMPTS=0
+BAN_MINUTES=0
+BAN_BACKEND=""
+SSHD_PENALTIES=""
 SOCKET_ACTIVATION=0
 SOCKET_WAS_ACTIVE=0
 SOCKET_WAS_ENABLED=0
@@ -282,8 +289,9 @@ rewrite_apt_sources() {
 }
 
 # Runs in a subshell so cleanup cannot overwrite the main SSH rollback trap.
-install_sudo_with_mirror() (
-    local mirror="$1" apt_dir="${2:-/etc/apt}" tmp file target original_umask
+install_with_mirror() (
+    local mirror="$1" apt_dir="$2" tmp file target original_umask
+    shift 2
     case "$mirror" in
         tuna) mirror="https://mirrors.tuna.tsinghua.edu.cn" ;;
         ustc) mirror="https://mirrors.ustc.edu.cn" ;;
@@ -322,22 +330,26 @@ install_sudo_with_mirror() (
         -o "Dir::State::lists=$tmp/lists"
     )
     apt-get "${apt_opts[@]}" -o APT::Update::Error-Mode=any update -qq || return 1
-    apt-get "${apt_opts[@]}" install -y -qq sudo || return 1
+    apt-get "${apt_opts[@]}" install -y -qq "$@" || return 1
 )
+
+apt_install() {
+    export DEBIAN_FRONTEND=noninteractive
+    if [[ "$APT_MIRROR" == "default" ]]; then
+        apt-get update -qq || return 1
+        apt-get install -y -qq "$@" || return 1
+    elif ! install_with_mirror "$APT_MIRROR" /etc/apt "$@"; then
+        print_err "Mirror installation failed; check connectivity or rerun without --mirror."
+        return 1
+    fi
+}
 
 ensure_sudo_installed() {
     if command -v sudo >/dev/null 2>&1; then
         return 0
     fi
     print_action "Installing sudo..."
-    export DEBIAN_FRONTEND=noninteractive
-    if [[ "$APT_MIRROR" == "default" ]]; then
-        apt-get update -qq || return 1
-        apt-get install -y -qq sudo || return 1
-    elif ! install_sudo_with_mirror "$APT_MIRROR"; then
-        print_err "Mirror installation failed; check connectivity or rerun without --mirror."
-        return 1
-    fi
+    apt_install sudo || return 1
     print_ok "sudo installed"
 }
 
@@ -348,7 +360,10 @@ create_user_if_missing() {
         return 0
     fi
     print_action "Creating user: ${u}"
-    adduser --disabled-password --gecos "" "$u" >/dev/null 2>&1
+    if ! adduser --disabled-password --gecos "" "$u" >/dev/null; then
+        print_err "Could not create user: ${u}"
+        return 1
+    fi
     print_ok "User created: ${u}"
 }
 
@@ -410,6 +425,11 @@ install_pubkey() {
     if grep -Fqx -- "$key" "$auth_keys"; then
         print_info "Public key already exists (skipped)"
     else
+        # Without a final newline, appending would corrupt the last key and
+        # the new one.
+        if [[ -s "$auth_keys" && -n "$(tail -c1 "$auth_keys")" ]]; then
+            printf '\n' >> "$auth_keys"
+        fi
         printf '%s\n' "$key" >> "$auth_keys"
         print_ok "Public key installed"
     fi
@@ -418,42 +438,87 @@ install_pubkey() {
     chown "$u:$user_group" "$ssh_dir" "$auth_keys"
 }
 
-write_sshd_config() {
-    local port="$1"
-    local permit_root="$2"
-    local dropin_dir="/etc/ssh/sshd_config.d"
-    local dropin_file="$dropin_dir/99-harden-ssh.conf"
+# Newer OpenSSH prints keywords as "Port", older versions as "port".
+effective_sshd_config() {
+    local output
+    output="$("$SSHD_BIN" -T -C "user=${1},host=localhost,addr=127.0.0.1")" || return 1
+    awk '{ key = tolower($1); sub(/^[^[:space:]]+/, ""); print key $0 }' <<< "$output"
+}
 
-    print_action "Writing sshd config"
-    mkdir -p -- "$dropin_dir"
-    if [[ -L "$dropin_file" || ( -e "$dropin_file" && ! -f "$dropin_file" ) ]]; then
-        print_err "Refusing to replace an unsafe sshd drop-in path"
-        return 1
-    fi
+# Failed logins add up per source address, and an address is blocked once its
+# total reaches min. The total decays every second, so size each failure to pass
+# min on the last allowed attempt with some time to spare.
+sshd_penalties() {
+    local block=$(( BAN_MINUTES * 60 )) slots=$(( 2 * BAN_ATTEMPTS - 1 ))
+    local failure="$(( (2 * block + slots - 1) / slots ))s" invalid=""
+    # Newer versions score unknown user names separately.
+    if [[ "$1" == *" invaliduser:"* ]]; then invalid=" invaliduser:${failure}"; fi
+    echo "authfail:${failure}${invalid} min:${block}s max:$(( block * 6 ))s"
+}
 
-    CONFIG_FILE="$dropin_file"
-    if [[ -e "$CONFIG_FILE" ]]; then
-        CONFIG_HAD_PREVIOUS=1
-        CONFIG_BACKUP="$(mktemp "$dropin_dir/.99-harden-ssh.rollback.XXXXXX")"
-        cp -p -- "$CONFIG_FILE" "$CONFIG_BACKUP"
-    fi
-
-    CONFIG_TEMP="$(mktemp "$dropin_dir/.99-harden-ssh.conf.XXXXXX")"
-    cat > "$CONFIG_TEMP" <<EOF
+render_sshd_config() {
+    local port="$1" permit_root="$2"
+    cat <<EOF
 # Managed by linux_ssh_init.sh
 # Distribution: ${DISTRO}
 
-Port ${port}
+${port}
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
 PermitRootLogin ${permit_root}
 EOF
+    if [[ "$BAN_BACKEND" == sshd ]]; then
+        echo "PerSourcePenalties $(sshd_penalties "$SSHD_PENALTIES")"
+    fi
+}
 
+install_sshd_config() {
+    CONFIG_TEMP="$(mktemp "$SSHD_DROPIN_DIR/.00-harden-ssh.conf.XXXXXX")"
+    render_sshd_config "$1" "$2" > "$CONFIG_TEMP"
     chmod 0644 "$CONFIG_TEMP"
     mv -f -- "$CONFIG_TEMP" "$CONFIG_FILE"
     CONFIG_TEMP=""
+}
+
+write_sshd_config() {
+    local port="$1" permit_root="$2" effective="" ports file
+    # sshd keeps the first value it reads, so sort before files such as
+    # 50-cloud-init.conf. Earlier versions of this script used 99-.
+    local dropin_file="$SSHD_DROPIN_DIR/00-harden-ssh.conf"
+    local legacy_file="$SSHD_DROPIN_DIR/99-harden-ssh.conf"
+
+    print_action "Writing sshd config"
+    mkdir -p -- "$SSHD_DROPIN_DIR"
+    for file in "$dropin_file" "$legacy_file"; do
+        if [[ -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
+            print_err "Refusing to replace an unsafe sshd drop-in path"
+            return 1
+        fi
+    done
+
+    CONFIG_FILE="$dropin_file"
+    if [[ -e "$CONFIG_FILE" ]]; then
+        CONFIG_BACKUP="$(mktemp "$SSHD_DROPIN_DIR/.00-harden-ssh.rollback.XXXXXX")"
+        cp -p -- "$CONFIG_FILE" "$CONFIG_BACKUP"
+        CONFIG_HAD_PREVIOUS=1
+    fi
     CONFIG_CHANGED=1
+    if [[ -e "$legacy_file" ]] && grep -q '^# Managed by linux_ssh_init.sh' "$legacy_file"; then
+        LEGACY_FILE="$legacy_file"
+        LEGACY_BACKUP="$(mktemp "$SSHD_DROPIN_DIR/.99-harden-ssh.rollback.XXXXXX")"
+        cp -p -- "$legacy_file" "$LEGACY_BACKUP"
+        rm -f -- "$legacy_file"
+    fi
+
+    # Port directives add up. Repeating one that is already set elsewhere makes
+    # sshd bind the port twice, so only add it when it is needed.
+    install_sshd_config "# Port ${port} is already set by the rest of the SSH configuration" "$permit_root"
+    effective="$(effective_sshd_config "$TARGET_USER" 2>/dev/null)" || effective=""
+    ports="$(awk '$1 == "port" { print $2 }' <<< "$effective" | sort -u)"
+    if [[ "$ports" != "$port" ]]; then
+        install_sshd_config "Port ${port}" "$permit_root"
+    fi
     print_ok "Config written: ${CONFIG_FILE}"
 }
 
@@ -467,10 +532,55 @@ sshd_check() {
     print_ok "Configuration valid and effective"
 }
 
+# systemd refuses to start a unit that was restarted several times within a few
+# seconds, which could leave SSH down after a rollback. Clear that count first.
+restart_ssh_unit() {
+    systemctl reset-failed "$SSH_SERVICE" 2>/dev/null || true
+    systemctl restart "$SSH_SERVICE" 2>/dev/null
+}
+
 # True when systemd owns the SSH listening port (default since Ubuntu 22.10).
 socket_activation_in_use() {
     systemctl is-active --quiet ssh.socket 2>/dev/null ||
         systemctl is-enabled --quiet ssh.socket 2>/dev/null
+}
+
+socket_ports() {
+    systemctl show -p Listen --value ssh.socket 2>/dev/null |
+        sed -nE '/^vsock/d; s/^.*:([0-9]+) \(Stream\)$/\1/p' | sort -un
+}
+
+# A socket that already listens on exactly the chosen port can stay in place.
+needs_socket_switch() {
+    socket_activation_in_use && [[ "$(socket_ports)" != "$SSH_PORT" ]]
+}
+
+# The port SSH uses now, or nothing if unknown. Prefer the port of this session;
+# sudo usually drops SSH_CONNECTION.
+detect_current_port() {
+    local port="" effective SSHD_BIN
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        port="${SSH_CONNECTION##* }"
+    elif systemctl is-active --quiet ssh.socket 2>/dev/null; then
+        port="$(socket_ports)" || port=""
+    else
+        SSHD_BIN="$(command -v sshd || echo /usr/sbin/sshd)"
+        effective="$(effective_sshd_config root 2>/dev/null)" || effective=""
+        port="$(awk '$1 == "port" { print $2 }' <<< "$effective")"
+    fi
+    port="${port%%$'\n'*}"
+    if is_valid_port "$port"; then echo "$port"; fi
+}
+
+# True when something other than SSH listens on the port.
+port_used_by_other() {
+    local listeners
+    command -v ss >/dev/null 2>&1 || return 1
+    listeners="$(ss -Htlnp "sport = :$1" 2>/dev/null)" || return 1
+    [[ -n "$listeners" && "$listeners" != *'"sshd"'* ]] || return 1
+    if [[ "$listeners" == *'"systemd"'* && $'\n'"$(socket_ports)"$'\n' == *$'\n'"$1"$'\n'* ]]; then
+        return 1
+    fi
 }
 
 # The socket can keep listening on the old port after ssh.service restarts, so
@@ -505,10 +615,10 @@ restore_ssh_socket() {
         if ! systemctl start ssh.socket 2>/dev/null; then
             print_err "Could not restart ssh.socket; falling back to ${SSH_SERVICE}.service"
             # Leave the service enabled so that SSH also survives a reboot.
-            systemctl restart "$SSH_SERVICE" 2>/dev/null
+            restart_ssh_unit
             return
         fi
-    elif ! systemctl restart "$SSH_SERVICE" 2>/dev/null; then
+    elif ! restart_ssh_unit; then
         return 1
     fi
     if (( SERVICE_WAS_ENABLED == 0 )); then
@@ -521,7 +631,7 @@ restart_sshd() {
         switch_to_ssh_service || exit 1
     fi
     print_action "Restarting SSH service"
-    if systemctl restart "${SSH_SERVICE}" 2>/dev/null; then
+    if restart_ssh_unit; then
         print_ok "SSH service restarted"
     else
         print_err "Failed to restart SSH service"
@@ -535,14 +645,72 @@ restart_sshd() {
 }
 
 open_ufw_if_present() {
-    local port="$1"
-    if command -v ufw >/dev/null 2>&1; then
-        if ufw status 2>/dev/null | grep -qiE 'Status:\s+active'; then
-            print_action "Configuring UFW firewall"
-            ufw allow "${port}/tcp" >/dev/null 2>&1
-            print_ok "UFW: TCP ${port} allowed"
-        fi
+    local port="$1" status
+    command -v ufw >/dev/null 2>&1 || return 0
+    # The status text is translated, so force English output.
+    status="$(LC_ALL=C ufw status 2>/dev/null)" || return 0
+    [[ "$status" == *"Status: active"* ]] || return 0
+    print_action "Configuring UFW firewall"
+    if ! ufw allow "${port}/tcp" >/dev/null; then
+        print_err "UFW could not allow TCP ${port}"
+        return 1
     fi
+    print_ok "UFW: TCP ${port} allowed"
+}
+
+# OpenSSH 9.8+ blocks abusive addresses itself. Use sshguard on older versions.
+select_ban_backend() {
+    local effective
+    BAN_BACKEND=""
+    (( BAN_ATTEMPTS > 0 )) || return 0
+    effective="$(effective_sshd_config root 2>/dev/null)" || effective=""
+    SSHD_PENALTIES="$(awk '$1 == "persourcepenalties"' <<< "$effective")"
+    if [[ -n "$SSHD_PENALTIES" ]]; then
+        BAN_BACKEND=sshd
+    else
+        BAN_BACKEND=sshguard
+    fi
+}
+
+# sshguard gives a failed key login for an existing user 2 points and a wrong
+# user name 10 to 12. With passwords disabled, attacks on root would hardly
+# count. Turn every failed connection into exactly one 10-point log line.
+sshguard_logreader() {
+    cat <<'EOF'
+LOGREADER="LANG=C journalctl -afb -p info -n1 -t sshd -o cat | sed -uE '/^(Connection (closed|reset) by|Disconnected from) invalid user /d; /^Received disconnect .*[[]preauth[]]/d; s/^(Connection (closed|reset) by|Disconnected from) authenticating user (.*) ([^ ]+) port ([0-9]+).*[[]preauth[]]/Failed password for \3 from \4 port \5 ssh2/'"
+EOF
+}
+
+# Runs after SSH is hardened. A failure here must not undo that work.
+# shellcheck disable=SC2120 # The optional path is for the tests.
+setup_sshguard() {
+    local conf="${1:-/etc/sshguard/sshguard.conf}" tmp
+    if systemctl is-active --quiet fail2ban 2>/dev/null; then
+        print_warn "fail2ban is already running, so sshguard was not installed. Check that its sshd jail covers port ${SSH_PORT}."
+        return 0
+    fi
+    print_action "Setting up sshguard"
+    if ! command -v sshguard >/dev/null 2>&1; then
+        apt_install sshguard nftables >/dev/null || return 1
+    fi
+    [[ -f "$conf" ]] || return 1
+    tmp="$(mktemp "${conf}.XXXXXX")" || return 1
+    # The file is a shell script in which the last assignment wins. Replace the
+    # block from an earlier run and keep everything else.
+    if ! { sed '/^# BEGIN linux_ssh_init.sh$/,/^# END linux_ssh_init.sh$/d' "$conf" &&
+           printf '%s\n' "# BEGIN linux_ssh_init.sh" "$(sshguard_logreader)" "THRESHOLD=$(( BAN_ATTEMPTS * 10 ))" \
+               "BLOCK_TIME=$(( BAN_MINUTES * 60 ))" "DETECTION_TIME=1800" \
+               "# END linux_ssh_init.sh"; } > "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 0644 "$tmp" && mv -f -- "$tmp" "$conf" || return 1
+    systemctl enable sshguard >/dev/null 2>&1 || return 1
+    systemctl reset-failed sshguard >/dev/null 2>&1 || true
+    systemctl restart sshguard >/dev/null 2>&1 || return 1
+    sleep 1
+    systemctl is-active --quiet sshguard || return 1
+    print_ok "sshguard: block after ${BAN_ATTEMPTS} failures for ${BAN_MINUTES} min"
 }
 
 # Preflight and rollback are intentionally limited to the sshd drop-in.
@@ -557,9 +725,9 @@ preflight_ssh() {
         print_err "Required tools: sshd, ssh-keygen, and systemctl"
         return 1
     fi
-    # With socket activation, systemd creates this directory only once the first
-    # connection starts ssh.service, and sshd -t fails without it.
-    if [[ ! -d "$SSHD_RUN_DIR" ]] && socket_activation_in_use; then
+    # systemd creates this directory only while ssh.service runs, and sshd -t
+    # fails without it. With ssh.socket, that is after the first connection.
+    if [[ ! -d "$SSHD_RUN_DIR" ]]; then
         mkdir -m 0755 -- "$SSHD_RUN_DIR" || return 1
     fi
     if ! "$SSHD_BIN" -t; then
@@ -568,13 +736,14 @@ preflight_ssh() {
     fi
     # Only record the state here. The switch happens in restart_sshd, after the
     # new configuration has been validated.
-    if [[ "$SSH_PORT" != "22" ]] && socket_activation_in_use; then
+    if needs_socket_switch; then
         SOCKET_ACTIVATION=1
         if systemctl is-active --quiet ssh.socket; then SOCKET_WAS_ACTIVE=1; fi
         if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then SOCKET_WAS_ENABLED=1; fi
         if systemctl is-enabled --quiet "$SSH_SERVICE" 2>/dev/null; then SERVICE_WAS_ENABLED=1; fi
         print_info "ssh.socket is in use; it will be replaced by ${SSH_SERVICE}.service"
     fi
+    select_ban_backend
 }
 
 verify_sshd_effective() {
@@ -589,7 +758,7 @@ verify_sshd_effective() {
 
 verify_sshd_for_user() {
     local user="$1" effective key expected actual spec
-    if ! effective="$("$SSHD_BIN" -T -C "user=${user},host=localhost,addr=127.0.0.1")"; then
+    if ! effective="$(effective_sshd_config "$user")"; then
         print_err "Could not inspect effective sshd settings"
         return 1
     fi
@@ -601,6 +770,8 @@ verify_sshd_for_user() {
         key="${spec%%:*}"
         expected="${spec#*:}"
         actual="$(awk -v k="$key" '$1 == k { print $2 }' <<< "$effective")"
+        # The same port may be listed twice; a different one is still an error.
+        if [[ "$key" == port ]]; then actual="$(sort -u <<< "$actual")"; fi
         # OpenSSH versions differ in which spelling sshd -T emits for the
         # same key-only root login policy. Accept only the exact legacy alias;
         # do not conflate it with yes, no, forced-commands-only, or extra lines.
@@ -610,10 +781,29 @@ verify_sshd_for_user() {
         fi
         if [[ "$actual" != "$expected" ]]; then
             print_err "Effective ${key} is '${actual:-unset}', expected '${expected}'"
-            print_info "Review earlier sshd_config.d files, Port directives, and Match blocks."
+            print_info "Review earlier sshd_config.d files, Port directives, and Match blocks:"
+            grep -nEi "^[[:space:]]*${key}[[:space:]=]" /etc/ssh/sshd_config "$SSHD_DROPIN_DIR"/*.conf 2>/dev/null >&2 || true
             return 1
         fi
     done
+    # ListenAddress can carry its own port and then ignores Port.
+    actual="$(awk '$1 == "listenaddress" { sub(/.*:/, "", $2); print $2 }' <<< "$effective" | sort -u)"
+    if [[ -n "$actual" && "$actual" != "$SSH_PORT" ]]; then
+        print_err "ListenAddress uses port ${actual//$'\n'/, }, expected ${SSH_PORT}; remove the port from ListenAddress"
+        return 1
+    fi
+    [[ "$user" == "$TARGET_USER" ]] || return 0
+    # The key goes to ~/.ssh/authorized_keys, so sshd has to read that file.
+    actual="$(awk '$1 == "authorizedkeysfile"' <<< "$effective")"
+    if [[ -n "$actual" && "$actual" != *".ssh/authorized_keys"* ]]; then
+        print_err "sshd does not read ~/.ssh/authorized_keys (${actual})"
+        return 1
+    fi
+    actual="$(awk '/^(allow|deny)(users|groups) / || (/^authenticationmethods / && $2 != "any")' <<< "$effective")"
+    if [[ -n "$actual" ]]; then
+        print_warn "Existing login restrictions apply; make sure ${user} can still log in:"
+        printf '%s\n' "$actual" >&2
+    fi
 }
 
 rollback_on_exit() {
@@ -629,6 +819,12 @@ rollback_on_exit() {
         elif ! rm -f -- "$CONFIG_FILE"; then
             print_err "Automatic rollback failed; remove ${CONFIG_FILE} manually!"
         fi
+        if [[ -n "$LEGACY_BACKUP" ]]; then
+            if ! mv -f -- "$LEGACY_BACKUP" "$LEGACY_FILE"; then
+                print_err "Automatic rollback failed; restore ${LEGACY_BACKUP} manually!"
+            fi
+            LEGACY_BACKUP=""
+        fi
         # If the new service was started, restore its previous configuration.
         if (( SOCKET_CHANGED == 1 )); then
             if ! restore_ssh_socket; then
@@ -636,12 +832,13 @@ rollback_on_exit() {
             fi
         elif (( SOCKET_ACTIVATION == 1 )); then
             : # Neither unit was touched, so the original listener still runs.
-        elif ! systemctl restart "$SSH_SERVICE" 2>/dev/null; then
+        elif ! restart_ssh_unit; then
             print_err "Could not restart the previous SSH service; inspect it manually"
         fi
     fi
     [[ -z "$CONFIG_TEMP" ]] || rm -f -- "$CONFIG_TEMP"
     [[ -z "$CONFIG_BACKUP" ]] || rm -f -- "$CONFIG_BACKUP"
+    [[ -z "$LEGACY_BACKUP" ]] || rm -f -- "$LEGACY_BACKUP"
     exit "$status"
 }
 
@@ -663,16 +860,24 @@ read_passwordless_sudo() {
 # Interactive Input Functions
 # ══════════════════════════════════════════════════════════════════════════════
 read_port() {
-    local default_port="${1:-22}"
+    local default_port="${1:-22}" current_port="${2:-}"
     local port=""
 
+    if [[ -n "$current_port" ]]; then
+        echo -e "${ARROW} Current SSH port: ${current_port} (enter it to keep it)" >&2
+    fi
+
     while true; do
-        echo -ne "${ARROW} New SSH port [${default_port}]: " >&2
+        echo -ne "${ARROW} SSH port [${default_port}]: " >&2
         read -r port || return 1
         port="${port:-$default_port}"
 
         if is_valid_port "$port"; then
-            if (( port < 1024 )) && (( port != 22 )); then
+            if [[ "$port" == "$current_port" ]]; then
+                break
+            elif port_used_by_other "$port"; then
+                print_warn "Port ${port} is already used by another program. Choose a different port."
+            elif (( port < 1024 )) && (( port != 22 )); then
                 print_warn "Port ${port} is a privileged port (< 1024)"
                 echo -ne "   Continue anyway? [y/N]: " >&2
                 read -r confirm || return 1
@@ -724,6 +929,40 @@ read_permit_root() {
             *) print_warn "Please enter 1 or 2" ;;
         esac
     done
+}
+
+read_number() {
+    local prompt="$1" default="$2" min="$3" max="$4" value=""
+    while true; do
+        echo -ne "${ARROW} ${prompt} [${default}]: " >&2
+        read -r value || return 1
+        value="${value:-$default}"
+        if [[ "$value" =~ ^[1-9][0-9]{0,4}$ ]] && (( value >= min && value <= max )); then
+            echo "$value"
+            return 0
+        fi
+        print_warn "Please enter a number between ${min} and ${max}"
+    done
+}
+
+# Prints "<attempts> <minutes>", or "0 0" when blocking is off.
+read_ban_policy() {
+    local choice="" attempts minutes
+    echo -e "${ARROW} Block IP addresses that repeatedly fail to log in:" >&2
+    echo "   1) On (built into OpenSSH 9.8+, sshguard on older versions)" >&2
+    echo "   2) Do not configure" >&2
+    while true; do
+        echo -ne "${ARROW} Select [1]: " >&2
+        read -r choice || return 1
+        case "${choice:-1}" in
+            1) break ;;
+            2) echo "0 0"; return ;;
+            *) print_warn "Please enter 1 or 2" ;;
+        esac
+    done
+    attempts="$(read_number "Failed logins before blocking" 5 2 20)" || return 1
+    minutes="$(read_number "Block duration in minutes" 10 1 1440)" || return 1
+    echo "$attempts $minutes"
 }
 
 read_pubkey() (
@@ -788,14 +1027,18 @@ read_pubkey() (
 )
 
 confirm_apply() {
-    local answer="" fingerprint
+    local answer="" fingerprint ban="not configured"
+    if (( BAN_ATTEMPTS > 0 )); then
+        ban="block for ${BAN_MINUTES} min after ${BAN_ATTEMPTS} failed logins"
+    fi
     fingerprint="$(ssh-keygen -lf - <<< "$PUBKEY" | awk '{print $1, $2, $NF}')" || return 1
     echo "" >&2
     printf '%s\n' "Review before applying:" \
         "  SSH port: $SSH_PORT" "  Login user: $TARGET_USER" \
         "  PermitRootLogin: $PERMIT_ROOT" "  Public key: $fingerprint" \
-        "  APT mirror: $APT_MIRROR (only if sudo must be installed)" >&2
-    if [[ "$SSH_PORT" != "22" ]] && socket_activation_in_use; then
+        "  Brute-force protection: $ban" \
+        "  APT mirror: $APT_MIRROR (only if packages must be installed)" >&2
+    if needs_socket_switch; then
         echo "  SSH activation: ssh.socket will be disabled and replaced by ssh.service" >&2
     fi
     # If a terminal does not support bracketed paste, discard any already
@@ -856,7 +1099,12 @@ main() {
     # Step 1: SSH Port
     # ─────────────────────────────────────────────────────────────────────────
     print_step 1 "SSH Port"
-    SSH_PORT="$(read_port 10022)"
+    # Keep a custom port by default; only suggest moving away from 22.
+    local current_port default_port
+    current_port="$(detect_current_port)" || current_port=""
+    default_port="${current_port:-10022}"
+    if [[ "$default_port" == 22 ]]; then default_port=10022; fi
+    SSH_PORT="$(read_port "$default_port" "$current_port")"
 
     # ─────────────────────────────────────────────────────────────────────────
     # Step 2: Login User
@@ -883,9 +1131,18 @@ main() {
     fi
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Step 4: Public Key
+    # Step 4: Brute-force Protection
     # ─────────────────────────────────────────────────────────────────────────
-    print_step 4 "Public Key"
+    print_step 4 "Brute-force Protection"
+    local ban_policy
+    ban_policy="$(read_ban_policy)"
+    BAN_ATTEMPTS="${ban_policy% *}"
+    BAN_MINUTES="${ban_policy#* }"
+
+    # ─────────────────────────────────────────────────────────────────────────
+    # Step 5: Public Key
+    # ─────────────────────────────────────────────────────────────────────────
+    print_step 5 "Public Key"
     PUBKEY="$(read_pubkey)"
     if ! confirm_apply; then
         print_warn "Cancelled before making changes."
@@ -893,9 +1150,9 @@ main() {
     fi
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Step 5: Apply Configuration
+    # Step 6: Apply Configuration
     # ─────────────────────────────────────────────────────────────────────────
-    print_step 5 "Apply Configuration"
+    print_step 6 "Apply Configuration"
 
     # Abort before touching accounts or configuration if SSH is not healthy.
     preflight_ssh
@@ -942,6 +1199,12 @@ main() {
     restart_sshd
     # The rollback trap can now remove the temporary backup on clean exit.
     CONFIG_CHANGED=0
+
+    if [[ "$BAN_BACKEND" == sshd ]]; then
+        print_ok "sshd: block after ${BAN_ATTEMPTS} failed logins for ${BAN_MINUTES} min"
+    elif [[ "$BAN_BACKEND" == sshguard ]] && ! setup_sshguard; then
+        print_warn "Could not set up sshguard; SSH hardening itself is complete. Try: apt install sshguard"
+    fi
 
     # Set cloud warning flag
     CLOUD_WARNING=1
